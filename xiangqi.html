@@ -358,22 +358,113 @@
     ? location.hostname : 'xiangqi.kernoq.top';
   const RELAY_PORT = 80;
 
-  // 与原 MQTT 客户端同接口的 WebSocket 适配层
+  // 与原 MQTT 客户端同接口的传输适配层：优先 WebSocket，
+  // 连不上时自动降级 HTTP 轮询（手机网络/代理常拦截 ws，轮询能穿透）
   class RelayClient {
     constructor(room) {
+      this.room = room;
       this.connected = false;
+      this.closedByUser = false;
       this.handlers = {};
-      this.ws = new WebSocket(`ws://${RELAY_HOST}:${RELAY_PORT}/?room=${encodeURIComponent(room)}`);
-      this.ws.onopen = () => { this.connected = true; this.emit('connect'); };
-      this.ws.onmessage = (e) => this.emit('message', '', e.data);
-      this.ws.onerror = () => this.emit('error');
-      this.ws.onclose = () => { this.connected = false; this.emit('close'); };
+      this.mode = 'ws';
+      this.pollSince = 0;
+      this.pollTimer = null;
+      this.url = `ws://${RELAY_HOST}:${RELAY_PORT}/?room=${encodeURIComponent(room)}`;
+      this.httpBase = `http://${RELAY_HOST}:${RELAY_PORT}`;
+      try {
+        this.ws = new WebSocket(this.url);
+      } catch (err) {
+        this.startPolling();
+        return;
+      }
+      this.wsTimer = setTimeout(() => {
+        if (!this.connected && !this.closedByUser) this.startPolling();
+      }, 3500);
+      this.ws.onopen = () => {
+        if (this.closedByUser || this.mode !== 'ws') { try { this.ws.close(); } catch (_) {} return; }
+        clearTimeout(this.wsTimer);
+        this.connected = true;
+        this.emit('connect');
+      };
+      this.ws.onmessage = (e) => {
+        if (this.closedByUser || this.mode !== 'ws') return;
+        this.emit('message', '', e.data);
+      };
+      this.ws.onerror = () => {
+        if (!this.connected && !this.closedByUser) this.startPolling();
+      };
+      this.ws.onclose = (ev) => {
+        const wasConnected = this.connected;
+        if (this.mode === 'ws') this.connected = false;
+        if (this.closedByUser) return;
+        if (!wasConnected && this.mode === 'ws') { this.startPolling(); return; }
+        if (this.mode === 'ws') {
+          this.emit('close', {
+            code: ev && ev.code ? ev.code : 1006,
+            reason: ev && ev.reason ? ev.reason : '',
+            wasConnected
+          });
+        }
+      };
+    }
+    startPolling() {
+      if (this.closedByUser || this.mode === 'poll') return;
+      this.mode = 'poll';
+      clearTimeout(this.wsTimer);
+      try { if (this.ws) this.ws.close(); } catch (_) {}
+      const poll = async () => {
+        if (this.closedByUser) return;
+        try {
+          const res = await fetch(`${this.httpBase}/poll?room=${encodeURIComponent(this.room)}&since=${this.pollSince}`, { cache: 'no-store' });
+          const data = await res.json();
+          if (!this.connected) {
+            this.connected = true;
+            this.emit('connect');
+          }
+          this.pollSince = data.latest;
+          for (const text of data.msgs) this.emit('message', '', text);
+        } catch (_) {
+          if (!this.connected) {
+            this.emit('error', new Error('poll failed'));
+            return;
+          }
+        }
+        this.pollTimer = setTimeout(poll, 700);
+      };
+      poll();
     }
     on(ev, fn) { this.handlers[ev] = fn; }
-    emit(ev, ...args) { if (this.handlers[ev]) this.handlers[ev](...args); }
-    subscribe(_topic, _opts, cb) { if (cb) cb(null); }
-    publish(_topic, msg) { if (this.connected) this.ws.send(msg); }
-    end() { try { this.ws.close(); } catch (_) {} }
+    emit(ev, ...args) { if (typeof this.handlers[ev] === 'function') this.handlers[ev](...args); }
+    subscribe(_topic, _opts, cb) {
+      if (typeof cb === 'function') cb(this.connected ? null : new Error('未连接'));
+    }
+    publish(_topic, msg) {
+      if (!this.connected) return false;
+      if (this.mode === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(msg);
+        return true;
+      }
+      if (this.mode === 'poll') {
+        let sender = '';
+        try { sender = JSON.parse(msg).sender || ''; } catch (_) {}
+        fetch(`${this.httpBase}/send?room=${encodeURIComponent(this.room)}&sender=${encodeURIComponent(sender)}`, {
+          method: 'POST', body: msg, cache: 'no-store'
+        }).catch(() => {});
+        return true;
+      }
+      return false;
+    }
+    end() {
+      this.closedByUser = true;
+      this.connected = false;
+      clearTimeout(this.wsTimer);
+      clearTimeout(this.pollTimer);
+      try {
+        if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+          this.ws.close(1000, 'client closed');
+        }
+      } catch (_) {}
+    }
   }
   const TOPIC_PREFIX = 'xiangqi-linda-room-';
   const SAFE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -750,10 +841,10 @@
 
     connectTimer = setTimeout(() => {
       if (!mqttClient || !mqttClient.connected) {
-        disconnectMqtt('连接超时：未能连上联机服务器，请点击「重新连接」重试。', true);
+        disconnectMqtt('连接超时：未能连上联机服务器（手机网络可能拦截了 WebSocket），请点击「重新连接」重试，或换个网络/浏览器。', true);
         btnRetryNet.style.display = 'inline-block';
       }
-    }, 8000);
+    }, 6000);
 
     mqttClient.on('connect', () => {
       clearTimeout(connectTimer);
@@ -861,14 +952,27 @@
     });
 
     mqttClient.on('error', () => {
-      // 由超时与重连逻辑统一处理
+      if (gameMode === 'online' && netStatus === 'connecting') {
+        clearTimeout(connectTimer);
+        disconnectMqtt('无法建立 WebSocket 连接（可能被手机网络或浏览器拦截），请点击「重新连接」重试，或换个网络/浏览器。', true);
+        btnRetryNet.style.display = 'inline-block';
+      }
     });
 
-    mqttClient.on('close', () => {
-      if (gameMode === 'online' && netStatus === 'connected') {
-        setNetBadge('disconnected', '已断开');
-        onlineTip.textContent = '网络通信已断开，可点击「重新连接」。';
+    mqttClient.on('close', (info) => {
+      if (gameMode !== 'online') return;
+      if (netStatus === 'connecting') {
+        clearTimeout(connectTimer);
+        disconnectMqtt('连接未建立即关闭（可能被手机网络或浏览器拦截），请点击「重新连接」重试，或换个网络/浏览器。', true);
         btnRetryNet.style.display = 'inline-block';
+      } else if (netStatus === 'waiting' || netStatus === 'connected') {
+        // 移动网络容易悄悄断开长连接：自动重连同一房间，配对码不变
+        const code = roomCode, host = isHost;
+        setNetBadge('connecting', '重连中...');
+        onlineTip.textContent = '连接中断，正在自动重连房间 ' + code + '...';
+        setTimeout(() => {
+          if (gameMode === 'online' && roomCode === code) connectToRoom(code, host, true);
+        }, 1500);
       }
     });
   }
